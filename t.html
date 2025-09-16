@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>左手柄→末端位姿（Y长按开始 / Menu单击暂停↔继续 / X长按退出 / Trigger夹爪）</title>
+<script src="https://cdn.jsdelivr.net/npm/roslib/build/roslib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<style>
+  body{font-family:system-ui,Arial;padding:12px;background:#fafafa}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}
+  input,button,select{padding:8px;border:1px solid #ddd;border-radius:10px;background:#fff}
+  button:active{transform:translateY(1px)}
+  .status.ok{color:#0a0}.status.bad{color:#a00}
+  .card{background:#fff;border:1px solid #eee;border-radius:12px;padding:12px;margin:8px 0}
+  pre{white-space:pre-wrap;background:#f6f8fa;border:1px solid #eee;border-radius:8px;padding:10px;height:180px;overflow:auto}
+  label{color:#555}
+</style>
+</head>
+<body>
+  <h2>Meta Quest 3 左手柄 → ROS（Y长按开始 / Menu单击暂停-继续 / X长按退出 / Trigger夹爪）</h2>
+
+  <div class="row card">
+    <div>ROS (ws):</div>
+    <input id="rosUrl" value="ws://172.20.10.2:9090" style="min-width:320px">
+    <button id="btnConnect">连接 ROS</button>
+    <span id="rosStatus" class="status">未连接</span>
+  </div>
+
+  <div class="row card">
+    <button id="btnEnterVR">Enter VR（必须点）</button>
+    <span id="xrStatus">XR: idle</span>
+    <span id="ctlStatus" class="status">控制：待机（长按Y开始）</span>
+    <label style="margin-left:8px;">姿态模式</label>
+    <select id="oriMode">
+      <option value="lock" selected>锁定（推荐）</option>
+      <option value="follow">跟随手柄</option>
+      <option value="mix">混合</option>
+    </select>
+    <label>混合系数(0..1)</label><input id="oriMix" type="number" value="0.5" step="0.1" style="width:80px">
+  </div>
+
+  <div class="row card" style="flex-wrap:wrap">
+    <label>位置缩放</label><input id="scale" type="number" value="0.30" step="0.05" style="width:80px">
+    <label>Z偏移</label><input id="zOffset" type="number" value="0.30" step="0.01" style="width:80px">
+    <label>|Y|≤</label><input id="yClamp" type="number" value="0.30" step="0.01" style="width:80px">
+    <label>X∈</label><input id="xMin" type="number" value="-0.20" step="0.01" style="width:80px">
+    <span>~</span><input id="xMax" type="number" value="0.50" step="0.01" style="width:80px">
+    <label>Z∈</label><input id="zMin" type="number" value="0.15" step="0.01" style="width:80px">
+    <span>~</span><input id="zMax" type="number" value="0.80" step="0.01" style="width:80px">
+  </div>
+
+  <div class="row card" style="flex-wrap:wrap">
+    <label>启动死区(m)</label><input id="startDeadband" type="number" value="0.02" step="0.005" style="width:80px">
+    <label>位置低通α</label><input id="alphaPos" type="number" value="0.3" step="0.05" style="width:80px">
+    <label>姿态低通α</label><input id="alphaOri" type="number" value="0.3" step="0.05" style="width:80px">
+    <label>发布上限(Hz)</label><input id="maxHz" type="number" value="60" step="5" style="width:80px">
+  </div>
+
+  <div class="row card" style="display:block">
+    <div><strong>竖直姿态（Y 长按时向 /joint_states 发布一次）：</strong></div>
+    <div style="font-size:13px;color:#666">关节名（与URDF一致）：</div>
+    <input id="jointNames" style="width:100%" value='["joint1","joint2","joint3","joint4","joint5","joint6","joint7"]'>
+    <div style="font-size:13px;color:#666;margin-top:6px">关节角 <b>弧度</b>（默认竖直）：</div>
+    <input id="uprightRad" style="width:100%" value='[0, 0, 0, 0, 0, 0, 0]'>
+  </div>
+
+  <div class="row card" style="display:block">
+    <div><strong>按钮索引（若无效，按住看诊断里的 pressed idx 再填）：</strong></div>
+    <label>Y(长按)</label><input id="Yidx" type="number" value="5" step="1" style="width:80px">
+    <label>X(长按)</label><input id="Xidx" type="number" value="4" step="1" style="width:80px">
+    <label>Menu(三横杠，单击切换暂停/恢复)</label><input id="PauseIdx" type="number" value="3" step="1" style="width:120px">
+  </div>
+
+  <div class="row card">
+    <strong>诊断</strong>
+    <pre id="diag">未进入 VR</pre>
+  </div>
+
+<script>
+(()=>{
+  // ==== 工具 ====
+  const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,v));
+  const nowStamp=()=>{const t=Date.now()/1000;return{secs:Math.floor(t),nsecs:Math.floor((t%1)*1e9)}}
+
+  // ==== ROS ====
+  let ros=null, pubPose=null, pubGrip=null, pubJS=null, pubCtl=null;
+  let tfBroadcaster = null; // 添加 tf 广播器
+  function connect(url){
+    if(ros){try{ros.close();}catch(e){}}
+    ros=new ROSLIB.Ros({url});
+    const st=document.getElementById('rosStatus');
+    ros.on('connection',()=>{st.textContent='已连接';st.className='status ok';
+      pubPose=new ROSLIB.Topic({ros,name:'/teleop/ee_target',messageType:'geometry_msgs/PoseStamped'});
+      pubGrip=new ROSLIB.Topic({ros,name:'/teleop/gripper_cmd',messageType:'std_msgs/Float32'});
+      pubJS  =new ROSLIB.Topic({ros,name:'/joint_states',messageType:'sensor_msgs/JointState'});
+      pubCtl =new ROSLIB.Topic({ros,name:'/teleop/control_state',messageType:'std_msgs/String'});
+      tfBroadcaster = new tf2_ros.TransformBroadcaster();  // 初始化 tf 广播器
+      publishCtl('idle'); // 初始置 idle
+    });
+    ros.on('error',()=>{st.textContent='错误';st.className='status bad';});
+    ros.on('close',()=>{st.textContent='断开';st.className='status bad';});
+  }
+  function publishPose(pose){
+    if(!pubPose)return;
+    pubPose.publish(new ROSLIB.Message({header:{frame_id:"base_link",stamp:nowStamp()},pose}));
+  }
+  function publishGrip(v){
+    if(!pubGrip)return;
+    pubGrip.publish(new ROSLIB.Message({data:clamp(v,0,1)}));
+  }
+  function publishCtl(state){
+    if(!pubCtl)return;
+    pubCtl.publish(new ROSLIB.Message({data:String(state)}));
+  }
+  function publishUprightOnce(){
+    if(!pubJS)return;
+    let names=[], pos=[];
+    try{ names=JSON.parse(document.getElementById('jointNames').value||'[]'); }catch(e){}
+    try{ pos  =JSON.parse(document.getElementById('uprightRad').value||'[]'); }catch(e){}
+    if(!Array.isArray(names)||!Array.isArray(pos)||names.length!==pos.length){ alert('竖直姿态配置不合法'); return; }
+    pubJS.publish(new ROSLIB.Message({header:{stamp:nowStamp()}, name:names, position:pos}));
+  }
+
+  // ==== XR ====
+  const xrSt=document.getElementById('xrStatus');
+  const ctlSt=document.getElementById('ctlStatus');
+  const diag=document.getElementById('diag');
+  let xrSession=null, refSpace=null;
+
+  // 控制状态
+  let controlEnabled=false, paused=false;
+  let skipDeadbandFrames=0;
+  const LONG_SEC=1.0;
+  let holdStart={}, fired={}, prevBtnDown={};
+
+  // 参数
+  const P = {
+    get scale(){return parseFloat(document.getElementById('scale').value)||0.30},
+    get zOffset(){return parseFloat(document.getElementById('zOffset').value)||0.30},
+    get yClamp(){return Math.abs(parseFloat(document.getElementById('yClamp').value)||0.30)},
+    get xMin(){return parseFloat(document.getElementById('xMin').value)||-0.2},
+    get xMax(){return parseFloat(document.getElementById('xMax').value)||0.5},
+    get zMin(){return parseFloat(document.getElementById('zMin').value)||0.15},
+    get zMax(){return parseFloat(document.getElementById('zMax').value)||0.8},
+    get startDead(){return parseFloat(document.getElementById('startDeadband').value)||0.02},
+    get alphaPos(){return Math.min(1,Math.max(0,parseFloat(document.getElementById('alphaPos').value)||0.3))},
+    get alphaOri(){return Math.min(1,Math.max(0,parseFloat(document.getElementById('alphaOri').value)||0.3))},
+    get maxHz(){return Math.max(10, parseFloat(document.getElementById('maxHz').value)||60)},
+    get oriMode(){return document.getElementById('oriMode').value},
+    get oriMix(){return Math.min(1,Math.max(0,parseFloat(document.getElementById('oriMix').value)||0.5))},
+    get Yidx(){return parseInt(document.getElementById('Yidx').value)||5},
+    get Xidx(){return parseInt(document.getElementById('Xidx').value)||4},
+    get PauseIdx(){return parseInt(document.getElementById('PauseIdx').value)||3},
+  };
+
+  // 四元数
+  function qAA(ax,ay,az,ang){const s=Math.sin(ang/2);return[ax*s,ay*s,az*s,Math.cos(ang/2)]}
+  function qMul(a,b){const[ax,ay,az,aw]=a,[bx,by,bz,bw]=b;return[
+    aw*bx+ax*bw+ay*bz-az*by,
+    aw*by-ax*bz+ay*bw+az*bx,
+    aw*bz+ax*by-ay*bx+az*bw,
+    aw*bw-ax*bx-ay*by-az*bz]}
+  function qConj(q){return[-q[0],-q[1],-q[2],q[3]]}
+  function qNorm(q){const n=Math.hypot(q[0],q[1],q[2],q[3])||1;return[q[0]/n,q[1]/n,q[2]/n,q[3]/n]}
+  function qDot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]}
+  function qSlerp(a,b,t){
+    let cos=qDot(a,b); if(cos<0){b=[-b[0],-b[1],-b[2],-b[3]]; cos=-cos;}
+    if(cos>0.9995){const out=[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2]),a[3]+t*(b[3]-a[3])]; return qNorm(out);}
+    const ang=Math.acos(Math.min(1,Math.max(-1,cos))), s=Math.sin(ang);
+    const w1=Math.sin((1-t)*ang)/s, w2=Math.sin(t*ang)/s;
+    return qNorm([a[0]*w1+b[0]*w2, a[1]*w1+b[1]*w2, a[2]*w1+b[2]*w2, a[3]*w1+b[3]*w2]);
+  }
+  const qRx=qAA(1,0,0,-Math.PI/2), qRz=qAA(0,0,1,Math.PI/2), qFixed=qMul(qRx,qRz);
+
+  // 低通
+  const lp=(a,prev,cur)=>prev==null?cur:(prev*(1-a)+cur*a);
+  let lpPos=[null,null,null], lpQuat=[null,null,null,null];
+
+  // 零位
+  let calibPos=null, calibQuat=null, requestZeroOnNext=false;
+
+  // 节流
+  let lastPub=0;
+
+  async function enterVR(){
+    try{
+      if(!navigator.xr) throw new Error('浏览器不支持 WebXR');
+      const ok=await navigator.xr.isSessionSupported('immersive-vr'); if(!ok) throw new Error('immersive-vr 不可用（建议HTTPS）');
+      xrSession=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
+      xrSt.textContent='XR: running'; xrSt.className='status ok';
+      const gl=document.createElement('canvas').getContext('webgl',{xrCompatible:true});
+      const renderer=new THREE.WebGLRenderer({canvas:gl.canvas,context:gl}); renderer.xr.enabled=true; await renderer.xr.setSession(xrSession);
+      refSpace=await xrSession.requestReferenceSpace('local-floor');
+      xrSession.requestAnimationFrame(onXRFrame);
+      xrSession.addEventListener('end',()=>{controlEnabled=false;paused=false;publishCtl('idle');ctlSt.textContent='控制：已退出';ctlSt.className='status';});
+    }catch(e){xrSt.textContent='XR: error';xrSt.className='status bad';diag.textContent='XR error: '+e.message;}
+  }
+
+
+
+  function onXRFrame(t, frame){
+    const s=frame.session;
+    let L=null; for(const src of s.inputSources){ if(src.handedness==='left' && src.gripSpace){L=src;break;} }
+    const lines=[];
+
+
+
+    if(L){
+      const gp=L.gamepad, pose=frame.getPose(L.gripSpace, refSpace);
+
+      let pressedIdx=[];
+      if(gp && gp.buttons){
+        const now=performance.now()/1000;
+        for(let i=0;i<gp.buttons.length;i++){
+          const b=gp.buttons[i], down=b&&(b.pressed||b.value>0.8);
+          if(down) pressedIdx.push(i);
+
+          // —— 长按 Y 开始：竖直 + 零位 + 立即控制 ——
+          if(down){
+            if(!(i in holdStart)){holdStart[i]=now;fired[i]=false;}
+            const held=now-holdStart[i];
+            if(!fired[i] && i===P.Yidx && held>=LONG_SEC){
+              publishUprightOnce();
+              if(pose){
+                calibPos=[pose.transform.position.x,pose.transform.position.y,pose.transform.position.z];
+                calibQuat=[pose.transform.orientation.x,pose.transform.orientation.y,pose.transform.orientation.z,pose.transform.orientation.w];
+                requestZeroOnNext=false;
+              }else requestZeroOnNext=true;
+              controlEnabled=true; paused=false; fired[i]=true;
+              publishCtl('running');                                  // 通知后端开始
+              lpPos=[null,null,null]; lpQuat=[null,null,null,null];
+              skipDeadbandFrames=5;
+              ctlSt.textContent='控制：运行中（Menu=暂停/恢复，X长按退出）'; ctlSt.className='status ok';
+            }
+            // —— 长按 X：退出 ——
+            if(!fired[i] && i===P.Xidx && held>=LONG_SEC){
+              fired[i]=true; controlEnabled=false; paused=false;
+              publishCtl('idle');                                     // 通知后端 idle
+              if(xrSession) xrSession.end().catch(()=>{});
+            }
+          }else{
+            delete holdStart[i]; delete fired[i];
+          }
+
+          // —— Menu 单击：暂停/恢复（沿触发） ——
+          const wasDown=!!prevBtnDown[i];
+          if(i===P.PauseIdx){
+            if(!wasDown && down){
+              paused=!paused;
+              publishCtl(paused ? 'paused' : 'running');              // 通知后端切换
+              ctlSt.textContent = paused ? '控制：已暂停（按 Menu 恢复）' : '控制：运行中（Menu=暂停/恢复，X长按退出）';
+              ctlSt.className   = paused ? 'status bad' : 'status ok';
+            }
+          }
+          prevBtnDown[i]=down;
+        }
+        // Trigger → 夹爪
+        publishGrip(gp.buttons[0]?.value||0);
+      }
+
+      if(requestZeroOnNext && pose){
+        calibPos=[pose.transform.position.x,pose.transform.position.y,pose.transform.position.z];
+        calibQuat=[pose.transform.orientation.x,pose.transform.orientation.y,pose.transform.orientation.z,pose.transform.orientation.w];
+        requestZeroOnNext=false;
+      }
+
+      if(pose && controlEnabled && !paused){
+        // 原始位姿
+        let p=[pose.transform.position.x, pose.transform.position.y, pose.transform.position.z];
+        let q=[pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w];
+
+        // 相对零位
+        if(calibPos && calibQuat){ p=[p[0]-calibPos[0],p[1]-calibPos[1],p[2]-calibPos[2]]; q=qMul(q,qConj(calibQuat)); }
+
+        // 启动死区
+        const disp=Math.hypot(p[0],p[1],p[2]);
+        if(!(skipDeadbandFrames>0) && disp < P.startDead){
+          lines.push(`等待启动：${disp.toFixed(3)} < ${P.startDead}`);
+          schedule(); return;
+        }
+        if(skipDeadbandFrames>0) skipDeadbandFrames--;
+
+        // 姿态模式
+        const qRx=[Math.sin(-Math.PI/4),0,0,Math.cos(-Math.PI/4)];
+        const qRz=[0,0,Math.sin(Math.PI/4),Math.cos(Math.PI/4)];
+        let qFollow=qMul(q,qMul(qRx,qRz)), qAligned=qFixed;
+        if(P.oriMode==='follow') qAligned=qFollow;
+        else if(P.oriMode==='mix') qAligned=qSlerp(qFixed, qFollow, P.oriMix);
+
+        // 缩放 + 偏移 + 工作空间夹限
+        p=[p[0]*P.scale, p[1]*P.scale, p[2]*P.scale + P.zOffset];
+        p[0]=clamp(p[0], P.xMin, P.xMax);
+        p[1]=clamp(p[1], -P.yClamp, P.yClamp);
+        p[2]=clamp(p[2], P.zMin, P.zMax);
+
+        // 低通
+        const aP=P.alphaPos, aQ=P.alphaOri;
+        lpPos=[lp(aP,lpPos[0],p[0]), lp(aP,lpPos[1],p[1]), lp(aP,lpPos[2],p[2])];
+        lpQuat=[lp(aQ,lpQuat[0],qAligned[0]), lp(aQ,lpQuat[1],qAligned[1]), lp(aQ,lpQuat[2],qAligned[2]), lp(aQ,lpQuat[3],qAligned[3])];
+
+        // 节流发布
+        const now = performance.now(), dtMin = 1000 / P.maxHz;
+        if(now - lastPub >= dtMin){
+          publishPose({position:{x:lpPos[0],y:lpPos[1],z:lpPos[2]},
+                       orientation:{x:lpQuat[0],y:lpQuat[1],z:lpQuat[2],w:lpQuat[3]}});
+          lastPub = now;
+        }
+
+        lines.push(`EE pos: [${lpPos.map(v=>v.toFixed(3)).join(', ')}]`);
+      }else if(controlEnabled && paused){
+        lines.push('控制已暂停（按 Menu 恢复）');
+      }else{
+        lines.push('控制未开启（长按Y开始）或无位姿');
+      }
+      lines.push(`pressed idx: [${pressedIdx.join(', ')}], Y=${P.Yidx} X=${P.Xidx} Menu=${P.PauseIdx}`);
+    }else{
+      lines.push('未检测到左手柄（先 Enter VR 并关闭手势跟踪）');
+    }
+    diag.textContent = lines.join('\n');
+    schedule();
+    if (pose) {
+            const transform = new tf2_ros.TransformStamped();
+            transform.header.stamp = nowStamp();
+            transform.header.frame_id = 'base_link';  // 将其与基准坐标系关联
+            transform.child_frame_id = 'vr_link';    // 创建 vr_link 作为子坐标系
+            transform.transform.translation.x = pose.transform.position.x;
+            transform.transform.translation.y = pose.transform.position.y;
+            transform.transform.translation.z = pose.transform.position.z;
+            transform.transform.rotation.x = pose.transform.orientation.x;
+            transform.transform.rotation.y = pose.transform.orientation.y;
+            transform.transform.rotation.z = pose.transform.orientation.z;
+            transform.transform.rotation.w = pose.transform.orientation.w;
+
+            tfBroadcaster.sendTransform(transform);  // 将 vr_link 坐标系广播出去
+        }
+
+
+
+    function schedule(){ frame.session.requestAnimationFrame(onXRFrame); }
+  }
+
+
+
+
+
+  document.getElementById('btnConnect').onclick=()=>connect(document.getElementById('rosUrl').value.trim());
+  document.getElementById('btnEnterVR').onclick=enterVR;
+
+  connect(document.getElementById('rosUrl').value.trim());
+})();
+
+
+
+
+</script>
+</body>
+</html>
